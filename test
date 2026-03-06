@@ -1,0 +1,371 @@
+import { useEffect, useMemo, useState } from "react";
+import { Search, Upload, FileText, BadgeDollarSign, ShieldCheck, AlertTriangle, RefreshCw } from "lucide-react";
+ 
+type Job = {
+  id: number;
+  status: string;
+  claim_number: string;
+  insured_name: string;
+  insurance_company: string;
+  policy_number: string;
+  referral_number: string;
+  year: string;
+  make: string;
+  model: string;
+  vin_full: string;
+  vin_masked: string;
+  vin_ok: boolean;
+  adas_required: boolean;
+  two_man_job: boolean;
+  nags_part_number: string | null;
+  nags_list_price: number | null;
+  molding_part_number: string | null;
+  molding_price: number | null;
+  work_order_uploaded: boolean;
+  adas_doc_uploaded: boolean;
+  invoice_url?: string | null;
+  created_at: string;
+};
+ 
+type IntakeResponse = {
+  ok: boolean;
+  job_id: number;
+};
+ 
+type AdasResponse = {
+  ok: boolean;
+  vin_full: string;
+  vin_masked: string;
+  vin_prefix_match: boolean | null;
+  vin_warning: string | null;
+  overwrite_message: string | null;
+};
+ 
+type BillResponse = {
+  ok: boolean;
+  status: string;
+  message: string;
+  invoice_number: string;
+  invoice_url: string;
+  vin_prefix_match: boolean | null;
+  vin_warning: string | null;
+};
+ 
+const STORAGE_KEY = "glass-billing-api-url";
+ 
+export default function App() {
+  const [apiUrl, setApiUrl] = useState<string>(() => localStorage.getItem(STORAGE_KEY) || "");
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [loadingJobs, setLoadingJobs] = useState(false);
+  const [selectedJobId, setSelectedJobId] = useState<number | null>(null);
+  const [toast, setToast] = useState<{ text: string; tone: "success" | "warning" | "error" } | null>(null);
+ 
+  const [rawText, setRawText] = useState("");
+  const [workOrderFile, setWorkOrderFile] = useState<File | null>(null);
+  const [adasFile, setAdasFile] = useState<File | null>(null);
+ 
+  const [nagsPartNumber, setNagsPartNumber] = useState("");
+  const [nagsListPrice, setNagsListPrice] = useState("");
+  const [moldingPartNumber, setMoldingPartNumber] = useState("");
+  const [moldingPrice, setMoldingPrice] = useState("");
+  const [twoManJob, setTwoManJob] = useState(false);
+  const [adasRequired, setAdasRequired] = useState(true);
+ 
+  const [email, setEmail] = useState("");
+  const [lastBillResult, setLastBillResult] = useState<BillResponse | null>(null);
+  const [lastAdasResult, setLastAdasResult] = useState<AdasResponse | null>(null);
+ 
+  const cleanedApiUrl = apiUrl.trim().replace(/\/$/, "");
+  const selectedJob = jobs.find((j) => j.id === selectedJobId) || null;
+ 
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEY, apiUrl);
+  }, [apiUrl]);
+ 
+  useEffect(() => {
+    if (cleanedApiUrl) {
+      refreshJobs();
+    }
+  }, [cleanedApiUrl]);
+ 
+  useEffect(() => {
+    if (!selectedJob) return;
+    setNagsPartNumber(selectedJob.nags_part_number || "");
+    setNagsListPrice(selectedJob.nags_list_price != null ? String(selectedJob.nags_list_price) : "");
+    setMoldingPartNumber(selectedJob.molding_part_number || "");
+    setMoldingPrice(selectedJob.molding_price != null ? String(selectedJob.molding_price) : "");
+    setTwoManJob(Boolean(selectedJob.two_man_job));
+    setAdasRequired(Boolean(selectedJob.adas_required));
+  }, [selectedJob]);
+ 
+  function showToast(text: string, tone: "success" | "warning" | "error") {
+    setToast({ text, tone });
+    window.setTimeout(() => setToast(null), 3500);
+  }
+ 
+  async function refreshJobs() {
+    if (!cleanedApiUrl) return;
+    setLoadingJobs(true);
+    try {
+      const res = await fetch(`${cleanedApiUrl}/jobs`);
+      if (!res.ok) throw new Error(await res.text());
+      const data: Job[] = await res.json();
+      setJobs(data);
+      if (!selectedJobId && data.length) setSelectedJobId(data[0].id);
+    } catch (err) {
+      showToast(`Could not load jobs: ${String(err)}`, "error");
+    } finally {
+      setLoadingJobs(false);
+    }
+  }
+ 
+  async function createFromWorkOrder() {
+    if (!cleanedApiUrl) return showToast("Paste your Railway API URL first.", "error");
+    if (!workOrderFile && !rawText.trim()) return showToast("Upload a work order PDF or paste raw text.", "error");
+ 
+    const form = new FormData();
+    if (workOrderFile) form.append("file", workOrderFile);
+    if (rawText.trim()) form.append("raw_text", rawText);
+    form.append("adas_required", String(adasRequired));
+    form.append("two_man_job", String(twoManJob));
+ 
+    try {
+      const res = await fetch(`${cleanedApiUrl}/intake-work-order`, { method: "POST", body: form });
+      if (!res.ok) throw new Error(await res.text());
+      const data: IntakeResponse = await res.json();
+      await refreshJobs();
+      setSelectedJobId(data.job_id);
+      setRawText("");
+      setWorkOrderFile(null);
+      showToast(`Job #${data.job_id} created.`, "success");
+    } catch (err) {
+      showToast(`Intake failed: ${String(err)}`, "error");
+    }
+  }
+ 
+  async function uploadAdas() {
+    if (!selectedJob) return showToast("Select a job first.", "error");
+    if (!cleanedApiUrl) return showToast("Paste your Railway API URL first.", "error");
+    if (!adasFile) return showToast("Choose an ADAS PDF first.", "error");
+ 
+    const form = new FormData();
+    form.append("file", adasFile);
+ 
+    try {
+      const res = await fetch(`${cleanedApiUrl}/jobs/${selectedJob.id}/upload-adas`, { method: "POST", body: form });
+      if (!res.ok) throw new Error(await res.text());
+      const data: AdasResponse = await res.json();
+      setLastAdasResult(data);
+      await refreshJobs();
+      showToast("ADAS uploaded.", data.vin_prefix_match === false ? "warning" : "success");
+    } catch (err) {
+      showToast(`ADAS upload failed: ${String(err)}`, "error");
+    }
+  }
+ 
+  async function savePricing() {
+    if (!selectedJob) return showToast("Select a job first.", "error");
+    if (!cleanedApiUrl) return showToast("Paste your Railway API URL first.", "error");
+ 
+    const payload = {
+      nags_part_number: nagsPartNumber,
+      nags_list_price: nagsListPrice ? Number(nagsListPrice) : null,
+      molding_part_number: moldingPartNumber,
+      molding_price: moldingPrice ? Number(moldingPrice) : null,
+      two_man_job: twoManJob,
+      adas_required: adasRequired,
+    };
+ 
+    try {
+      const res = await fetch(`${cleanedApiUrl}/jobs/${selectedJob.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      await refreshJobs();
+      showToast("Pricing saved.", "success");
+    } catch (err) {
+      showToast(`Save failed: ${String(err)}`, "error");
+    }
+  }
+ 
+  async function generateInvoice() {
+    if (!selectedJob) return showToast("Select a job first.", "error");
+    if (!cleanedApiUrl) return showToast("Paste your Railway API URL first.", "error");
+ 
+    try {
+      const query = email.trim() ? `?email=${encodeURIComponent(email.trim())}` : "";
+      const res = await fetch(`${cleanedApiUrl}/jobs/${selectedJob.id}/bill${query}`, { method: "POST" });
+      if (!res.ok) throw new Error(await res.text());
+      const data: BillResponse = await res.json();
+      setLastBillResult(data);
+      await refreshJobs();
+      showToast("Invoice generated.", data.vin_prefix_match === false ? "warning" : "success");
+    } catch (err) {
+      showToast(`Billing failed: ${String(err)}`, "error");
+    }
+  }
+ 
+  const filteredJobs = useMemo(() => jobs, [jobs]);
+ 
+  return (
+    <div style={{ minHeight: "100vh", background: "#f8fafc", color: "#0f172a", padding: 24, fontFamily: "Arial, sans-serif" }}>
+      <div style={{ maxWidth: 1400, margin: "0 auto" }}>
+        <h1 style={{ fontSize: 32, marginBottom: 8 }}>Glass Billing Dashboard</h1>
+        <p style={{ color: "#475569", marginBottom: 24 }}>Clean intake, ADAS verification, pricing, and invoice generation.</p>
+ 
+        <div style={{ background: "white", border: "1px solid #e2e8f0", borderRadius: 16, padding: 16, marginBottom: 20 }}>
+          <div style={{ fontWeight: 700, marginBottom: 8 }}>Backend URL</div>
+          <input
+            value={apiUrl}
+            onChange={(e) => setApiUrl(e.target.value)}
+            placeholder="https://your-railway-url.up.railway.app"
+            style={{ width: "100%", padding: 12, borderRadius: 12, border: "1px solid #cbd5e1" }}
+          />
+        </div>
+ 
+        <div style={{ display: "grid", gridTemplateColumns: "1.1fr 0.9fr", gap: 20 }}>
+          <div>
+            <div style={{ background: "white", border: "1px solid #e2e8f0", borderRadius: 16, padding: 16, marginBottom: 20 }}>
+              <div style={{ fontWeight: 700, marginBottom: 8 }}>New Work Order Intake</div>
+              <input type="file" accept="application/pdf" onChange={(e) => setWorkOrderFile(e.target.files?.[0] || null)} />
+              <div style={{ margin: "12px 0", color: "#64748b" }}>or paste raw text</div>
+              <textarea
+                rows={8}
+                value={rawText}
+                onChange={(e) => setRawText(e.target.value)}
+                style={{ width: "100%", padding: 12, borderRadius: 12, border: "1px solid #cbd5e1" }}
+              />
+              <div style={{ marginTop: 12, display: "flex", gap: 16 }}>
+                <label><input type="checkbox" checked={adasRequired} onChange={(e) => setAdasRequired(e.target.checked)} /> ADAS required</label>
+                <label><input type="checkbox" checked={twoManJob} onChange={(e) => setTwoManJob(e.target.checked)} /> 2-man job</label>
+              </div>
+              <button onClick={createFromWorkOrder} style={{ marginTop: 12, padding: "12px 16px", borderRadius: 12, background: "#0f172a", color: "white", border: "none" }}>
+                Create Job from Work Order
+              </button>
+            </div>
+ 
+            <div style={{ background: "white", border: "1px solid #e2e8f0", borderRadius: 16, padding: 16 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 12 }}>
+                <div style={{ fontWeight: 700 }}>Jobs</div>
+                <button onClick={refreshJobs} style={{ padding: "10px 14px", borderRadius: 12, border: "1px solid #cbd5e1", background: "white" }}>Refresh</button>
+              </div>
+              {loadingJobs ? (
+                <div>Loading jobs...</div>
+              ) : (
+                <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                  <thead>
+                    <tr style={{ textAlign: "left", borderBottom: "1px solid #e2e8f0" }}>
+                      <th style={{ padding: "10px 0" }}>Job</th>
+                      <th>Claim</th>
+                      <th>Insured</th>
+                      <th>Vehicle</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredJobs.map((job) => (
+                      <tr
+                        key={job.id}
+                        onClick={() => setSelectedJobId(job.id)}
+                        style={{
+                          cursor: "pointer",
+                          borderBottom: "1px solid #f1f5f9",
+                          background: selectedJobId === job.id ? "#f1f5f9" : "transparent",
+                        }}
+                      >
+                        <td style={{ padding: "12px 0" }}>#{job.id}</td>
+                        <td>{job.claim_number}</td>
+                        <td>{job.insured_name || "—"}</td>
+                        <td>{[job.year, job.make, job.model].filter(Boolean).join(" ") || "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+ 
+          <div>
+            <div style={{ background: "white", border: "1px solid #e2e8f0", borderRadius: 16, padding: 16, marginBottom: 20 }}>
+              <div style={{ fontWeight: 700, marginBottom: 12 }}>Selected Job</div>
+              {selectedJob ? (
+                <>
+                  <div>Job #{selectedJob.id}</div>
+                  <div>Claim: {selectedJob.claim_number || "—"}</div>
+                  <div>Insured: {selectedJob.insured_name || "—"}</div>
+                  <div>Masked VIN: {selectedJob.vin_masked || "—"}</div>
+                  <div>Full VIN: {selectedJob.vin_full || "—"}</div>
+ 
+                  <div style={{ marginTop: 16, fontWeight: 700 }}>Upload ADAS</div>
+                  <input type="file" accept="application/pdf" onChange={(e) => setAdasFile(e.target.files?.[0] || null)} />
+                  <button onClick={uploadAdas} style={{ marginTop: 12, padding: "10px 14px", borderRadius: 12, background: "#0f172a", color: "white", border: "none" }}>
+                    Upload ADAS
+                  </button>
+ 
+                  {lastAdasResult?.vin_warning ? (
+                    <div style={{ marginTop: 12, color: "#92400e" }}>{lastAdasResult.vin_warning}</div>
+                  ) : null}
+                </>
+              ) : (
+                <div>Select a job first.</div>
+              )}
+            </div>
+ 
+            <div style={{ background: "white", border: "1px solid #e2e8f0", borderRadius: 16, padding: 16, marginBottom: 20 }}>
+              <div style={{ fontWeight: 700, marginBottom: 12 }}>Pricing</div>
+              <input placeholder="NAGS Part #" value={nagsPartNumber} onChange={(e) => setNagsPartNumber(e.target.value)} style={{ width: "100%", padding: 12, borderRadius: 12, border: "1px solid #cbd5e1", marginBottom: 10 }} />
+              <input placeholder="NAGS List Price" value={nagsListPrice} onChange={(e) => setNagsListPrice(e.target.value)} style={{ width: "100%", padding: 12, borderRadius: 12, border: "1px solid #cbd5e1", marginBottom: 10 }} />
+              <input placeholder="Molding Part #" value={moldingPartNumber} onChange={(e) => setMoldingPartNumber(e.target.value)} style={{ width: "100%", padding: 12, borderRadius: 12, border: "1px solid #cbd5e1", marginBottom: 10 }} />
+              <input placeholder="Molding Price" value={moldingPrice} onChange={(e) => setMoldingPrice(e.target.value)} style={{ width: "100%", padding: 12, borderRadius: 12, border: "1px solid #cbd5e1", marginBottom: 10 }} />
+              <div style={{ marginTop: 8, display: "flex", gap: 16 }}>
+                <label><input type="checkbox" checked={adasRequired} onChange={(e) => setAdasRequired(e.target.checked)} /> ADAS required</label>
+                <label><input type="checkbox" checked={twoManJob} onChange={(e) => setTwoManJob(e.target.checked)} /> 2-man job</label>
+              </div>
+              <button onClick={savePricing} style={{ marginTop: 12, padding: "10px 14px", borderRadius: 12, border: "1px solid #cbd5e1", background: "white" }}>
+                Save Pricing
+              </button>
+            </div>
+ 
+            <div style={{ background: "white", border: "1px solid #e2e8f0", borderRadius: 16, padding: 16 }}>
+              <div style={{ fontWeight: 700, marginBottom: 12 }}>Billing</div>
+              <input
+                placeholder="Email recipient (optional)"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                style={{ width: "100%", padding: 12, borderRadius: 12, border: "1px solid #cbd5e1", marginBottom: 10 }}
+              />
+              <button onClick={generateInvoice} style={{ padding: "12px 16px", borderRadius: 12, background: "#0f172a", color: "white", border: "none" }}>
+                Generate Invoice
+              </button>
+ 
+              {lastBillResult ? (
+                <div style={{ marginTop: 12 }}>
+                  <div>{lastBillResult.message}</div>
+                  <div style={{ marginTop: 8 }}>Invoice #: {lastBillResult.invoice_number}</div>
+                  <div style={{ marginTop: 8, wordBreak: "break-all" }}>{lastBillResult.invoice_url}</div>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      </div>
+ 
+      {toast ? (
+        <div
+          style={{
+            position: "fixed",
+            right: 20,
+            bottom: 20,
+            background: toast.tone === "error" ? "#dc2626" : toast.tone === "warning" ? "#d97706" : "#059669",
+            color: "white",
+            padding: "12px 16px",
+            borderRadius: 14,
+          }}
+        >
+          {toast.text}
+        </div>
+      ) : null}
+    </div>
+  );
+}
